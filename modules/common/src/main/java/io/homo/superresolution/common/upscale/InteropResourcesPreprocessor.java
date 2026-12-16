@@ -50,6 +50,7 @@ public class InteropResourcesPreprocessor {
     private static final Map<TextureCopyKey, ComputePipeline> textureCopyPipelineCache = new HashMap<>();
     private static final Map<ProcessInputKey, ComputePipeline> processInputPipelineCache = new HashMap<>();
     private static final Map<DeviceFormatKey, ComputePipeline> flipMotionVectorYPipelineCache = new HashMap<>();
+    private static final Map<CaptureInputKey, ComputePipeline> captureInputPipelineCache = new HashMap<>();
 
     private static boolean isInit = false;
 
@@ -163,6 +164,10 @@ public class InteropResourcesPreprocessor {
     }
 
     public static void destroy() {
+        for (ComputePipeline pipeline : captureInputPipelineCache.values()) {
+            destroyPipeline(pipeline);
+        }
+        captureInputPipelineCache.clear();
         for (ComputePipeline pipeline : textureCopyPipelineCache.values()) {
             destroyPipeline(pipeline);
         }
@@ -403,6 +408,63 @@ public class InteropResourcesPreprocessor {
         }
     }
 
+    private record CaptureInputKey(TextureFormat format, boolean motionVector, String preprocessing) {}
+
+    /** Copies an SR render region, optionally expanding it to the FG output grid. */
+    public static void captureFrameGenerationInput(ITexture input, ITexture output,
+            int sourceWidth, int sourceHeight, boolean motionVector,
+            @Nullable String preprocessing) {
+        if (!isInit) init();
+        CaptureInputKey key = new CaptureInputKey(output.getTextureFormat(), motionVector, preprocessing);
+        ComputePipeline pipeline = captureInputPipelineCache.get(key);
+        if (pipeline == null) {
+            String source = String.join("\n", FileReadHelper.readText("/shader/interop/capture_fg_input.comp.glsl"));
+            if (motionVector && preprocessing != null) {
+                source = source.replace("void main()", preprocessing + "\nvoid main()");
+            }
+            var builder = ShaderDescription.create()
+                    .compute(new ShaderSource(ShaderType.Compute, source, false))
+                    .name("fg_capture_" + key.hashCode())
+                    .addDefine("OUTPUT_FORMAT", output.getTextureFormat().getGlslFormatQualifier())
+                    .uniformSamplerTexture("inputTexture", 0)
+                    .uniformStorageTexture("outputTexture", 1);
+            if (motionVector) builder.addDefine("MOTION_VECTOR", "1");
+            if (motionVector && preprocessing != null) {
+                builder.addDefine("MOTION_VECTOR_PREPROCESSING_FUNCTION_INJECTED", "1");
+            }
+            IShaderProgram shader = RenderSystems.current().device().createShaderProgram(builder.build());
+            shader.compile();
+            pipeline = ComputePipeline.builder().shader(shader).build(RenderSystems.current().device());
+            captureInputPipelineCache.put(key, pipeline);
+        }
+        // Input dimensions are per-dispatch data, not shader variants or texture allocation size.
+        org.lwjgl.opengl.GL41.glProgramUniform2i(Math.toIntExact(pipeline.shader().handle()),
+                0, sourceWidth, sourceHeight);
+        pipeline.descriptorSet().samplerTexture("inputTexture", input);
+        pipeline.descriptorSet().storageImage("outputTexture", output);
+        pipeline.descriptorSet().update();
+        ICommandBuffer commands = RenderSystems.current().device().defaultCommandPool().createCommandBuffer();
+        try {
+            commands.begin();
+            commands.bindPipeline(pipeline);
+            commands.dispatch((output.getWidth() + 15) / 16, (output.getHeight() + 15) / 16, 1);
+            commands.end();
+            RenderSystems.current().device().submitCommandBuffer(commands);
+        } finally {
+            commands.destroy();
+        }
+    }
+
+    /** Applies the SR motion-vector preprocessing hook to a capture copy at matching dimensions. */
+    public static void processMotionVector(
+            ITexture input,
+            ITexture output,
+            @Nullable String motionVectorPreprocessingFunction,
+            boolean flipY) {
+        processInputTextures(null, null, null, null, input, output, null, null,
+                motionVectorPreprocessingFunction, flipY);
+    }
+
     public static void flipMotionVectorY(ICommandBuffer commandBuffer, ITexture input, ITexture output) {
         if (!isInit) {
             init();
@@ -434,8 +496,8 @@ public class InteropResourcesPreprocessor {
         pipeline.descriptorSet().update();
         commandBuffer.bindPipeline(pipeline);
         commandBuffer.dispatch(
-                (input.getWidth() + 15) / 16,
-                (input.getHeight() + 15) / 16,
+                (output.getWidth() + 15) / 16,
+                (output.getHeight() + 15) / 16,
                 1
         );
     }

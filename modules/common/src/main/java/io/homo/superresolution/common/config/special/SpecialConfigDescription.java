@@ -26,6 +26,7 @@ import net.minecraft.network.chat.Component;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -43,10 +44,12 @@ public class SpecialConfigDescription<T> {
 
     protected Class<? extends Enum<?>> clazz = null;
     protected Pair<Float, Float> valueRange = null;
+    protected float valueStep = 0.01f;
     protected Consumer<T> saveConsumer;
     protected boolean valueNameIsSupplier = false;
     protected Supplier<T> valueSupplier = null;
     protected Predicate<T> itemEnableRequirement = (a) -> true;
+    protected BooleanSupplier displayRequirement = () -> true;
     protected boolean requiresRestartGame;
 
     public static <T> SpecialConfigDescription<T> of(String key, ConfigSpecType type, T defaultValue) {
@@ -108,6 +111,15 @@ public class SpecialConfigDescription<T> {
 
     public SpecialConfigDescription<T> setValueRange(Pair<Float, Float> valueRange) {
         this.valueRange = valueRange;
+        return this;
+    }
+
+    public float getValueStep() {
+        return valueStep;
+    }
+
+    public SpecialConfigDescription<T> setValueStep(float valueStep) {
+        this.valueStep = valueStep;
         return this;
     }
 
@@ -187,6 +199,10 @@ public class SpecialConfigDescription<T> {
         return valueSupplier != null ? valueSupplier.get() : value;
     }
 
+    public boolean hasValueSupplier() {
+        return valueSupplier != null;
+    }
+
     public SpecialConfigDescription<T> setValue(T value) {
         this.value = value;
         return this;
@@ -205,6 +221,15 @@ public class SpecialConfigDescription<T> {
     /** Gates individual entries of an enum option, e.g. to forbid turning a dependency off. */
     public SpecialConfigDescription<T> setItemEnableRequirement(Predicate<T> itemEnableRequirement) {
         this.itemEnableRequirement = itemEnableRequirement;
+        return this;
+    }
+
+    public boolean isDisplayed() {
+        return displayRequirement.getAsBoolean();
+    }
+
+    public SpecialConfigDescription<T> setDisplayRequirement(BooleanSupplier displayRequirement) {
+        this.displayRequirement = Objects.requireNonNull(displayRequirement, "displayRequirement cannot be null");
         return this;
     }
 

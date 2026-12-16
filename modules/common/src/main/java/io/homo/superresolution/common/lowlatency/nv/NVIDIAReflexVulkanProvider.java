@@ -40,7 +40,11 @@ public final class NVIDIAReflexVulkanProvider implements LowLatencyProvider {
     private static final int PACING_WARMUP_FRAMES = 3;
 
     private final AdaptiveFrameCap frameCap = new AdaptiveFrameCap();
+    private final HostAdaptiveFrameCap hostCap = new HostAdaptiveFrameCap();
     private OptionsKey lastAppliedOptions;
+    private Stabilization stabilization = Stabilization.OFF;
+    private int userIntervalUs;
+    private boolean hostAutoFrameLimit;
     private int pacingWarmupRemaining;
 
     public NVIDIAReflexVulkanProvider() {
@@ -74,15 +78,33 @@ public final class NVIDIAReflexVulkanProvider implements LowLatencyProvider {
         VulkanLowLatency.setActive(false);
         lastAppliedOptions = null;
         frameCap.reset();
+        hostCap.reset();
+        stabilization = Stabilization.OFF;
+        hostAutoFrameLimit = false;
     }
 
     @Override
     public void refresh() {
         int reflexMode = SuperResolutionConfig.getNVIDIAReflexMode().ordinal();
+        Stabilization next = !stabilizesFrameRate() ? Stabilization.OFF
+                : FrameGeneration.prefersHostFrameRateStabilization() ? Stabilization.HOST : Stabilization.DRIVER;
+        if (next != stabilization) {
+            stabilization = next;
+            frameCap.reset();
+            hostCap.reset();
+        }
+        userIntervalUs = userRealFrameIntervalUs();
+        boolean nextHostAutoFrameLimit = Minecraft.getInstance().level != null
+                && FrameGeneration.hostAutoFrameRateLimit() > 0;
+        if (hostAutoFrameLimit != nextHostAutoFrameLimit) {
+            hostAutoFrameLimit = nextHostAutoFrameLimit;
+            hostCap.reset();
+        }
         OptionsKey desired = new OptionsKey(
                 reflexMode != NVIDIAReflexMode.OFF.ordinal(),
                 reflexMode == NVIDIAReflexMode.BOOST.ordinal(),
-                Math.max(userRealFrameIntervalUs(), stabilizesFrameRate() ? frameCap.capMicros() : 0)
+                hostAutoFrameLimit ? 0
+                        : Math.max(userIntervalUs, stabilization == Stabilization.DRIVER ? frameCap.capMicros() : 0)
         );
         if (desired.equals(lastAppliedOptions)) {
             return;
@@ -97,6 +119,7 @@ public final class NVIDIAReflexVulkanProvider implements LowLatencyProvider {
         pacingWarmupRemaining = PACING_WARMUP_FRAMES;
         lastAppliedOptions = null;
         frameCap.reset();
+        hostCap.reset();
     }
 
     @Override
@@ -110,10 +133,15 @@ public final class NVIDIAReflexVulkanProvider implements LowLatencyProvider {
         // driver's low-latency mode held every present for 25.7 ms (19 fps, 100 ms latency).
         VulkanLowLatency.sleep();
         long frameStart = System.nanoTime();
-        if (stabilizesFrameRate()) {
+        if (!hostAutoFrameLimit && stabilization == Stabilization.DRIVER) {
             // The frame start scheduler's hold keeps frames from queuing just as the sleep does.
-            frameCap.onFrameStart(frameStart, userRealFrameIntervalUs() * 1000L,
+            frameCap.onFrameStart(frameStart, userIntervalUs * 1000L,
                     frameStart - sleepStart + FrameStartScheduler.lastHoldNanos());
+        } else if (!hostAutoFrameLimit && stabilization == Stabilization.HOST) {
+            try (var trace = FramePacingTrace.INSTANCE.begin(
+                    "host_frame_stabilization", -1, -1L, -1L, -1L, -1L, "REAL", "")) {
+                hostCap.pace(userIntervalUs * 1000L);
+            }
         } else {
             frameCap.reset();
         }
@@ -174,7 +202,7 @@ public final class NVIDIAReflexVulkanProvider implements LowLatencyProvider {
             return 0;
         }
         int outputMultiplier = FrameGeneration.isFrameGenerationEnabled() && Minecraft.getInstance().level != null
-                ? 1 + FrameGeneration.displayedMode().generatedFrameCount()
+                ? 1 + FrameGeneration.runtimeGeneratedFrameCount()
                 : 1;
         return (int) (((long) outputMultiplier * 1_000_000L + framerateLimit - 1) / framerateLimit);
     }
@@ -185,4 +213,6 @@ public final class NVIDIAReflexVulkanProvider implements LowLatencyProvider {
             int frameIntervalUs
     ) {
     }
+
+    private enum Stabilization { OFF, DRIVER, HOST }
 }

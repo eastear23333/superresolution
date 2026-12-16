@@ -42,8 +42,8 @@ public final class AsyncFramePresenter implements AutoCloseable {
     final Object stateLock = new Object();
     final FrameQueue<FrameGenerationWork> generationQueue =
             new FrameQueue<>(GENERATION_QUEUE_CAPACITY);
-    final FrameQueue<PresentImageBatch> presentationQueue =
-            new FrameQueue<>(PRESENTATION_QUEUE_CAPACITY, PresentImageBatch::imageCount);
+    final FrameQueue<PresentImageBatch> presentationQueue;
+    private final PresentQueueBudget presentationBudget;
     final PresentPacer pacer;
     private final String providerId;
     private final AtomicLong nextRealIndex = new AtomicLong();
@@ -81,6 +81,11 @@ public final class AsyncFramePresenter implements AutoCloseable {
             throw new IllegalStateException("The presenter requires the selected provider's async queues");
         }
         this.providerId = providerId;
+        boolean overlap = FrameGeneration.allowsHighMultiplierPresentationOverlap(providerId)
+                && !Boolean.getBoolean("superresolution.disableHighMultiplierOverlap");
+        this.presentationBudget = new PresentQueueBudget(MAX_PRESENTS_PER_BATCH, overlap);
+        this.presentationQueue = new FrameQueue<>(presentationBudget.capacity(),
+                batch -> presentationBudget.weight(batch.imageCount()));
         this.framePacingTiming = timing;
         this.pacer = pacer;
         this.generationWorker = new FrameGenerationWorker(this, swapchain, device, providerId);
@@ -91,6 +96,10 @@ public final class AsyncFramePresenter implements AutoCloseable {
 
     String providerId() {
         return providerId;
+    }
+
+    void awaitPresentationCapacity(int images) throws InterruptedException {
+        presentationQueue.awaitCapacityFor(presentationBudget.weight(images));
     }
 
     boolean enqueue(FrameResources resources, boolean presentAllowed) {

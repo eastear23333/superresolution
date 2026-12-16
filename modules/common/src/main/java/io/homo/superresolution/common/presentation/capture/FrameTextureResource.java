@@ -19,7 +19,6 @@
 package io.homo.superresolution.common.presentation.capture;
 
 import io.homo.superresolution.common.minecraft.handler.RenderHandlerManager;
-import io.homo.superresolution.common.minecraft.handler.RenderHandlerManager;
 import io.homo.superresolution.common.perf.PerformanceTracker;
 import io.homo.superresolution.common.presentation.window.PresentationWindowState;
 import io.homo.superresolution.common.minecraft.B3DVulkanBridge;
@@ -49,6 +48,7 @@ import org.lwjgl.sdl.SDLVideo;
 import org.lwjgl.glfw.GLFW;
 #endif
 import org.lwjgl.opengl.GL11;
+import org.jetbrains.annotations.Nullable;
 
 import static org.lwjgl.opengl.EXTSemaphore.GL_LAYOUT_TRANSFER_DST_EXT;
 import static org.lwjgl.opengl.EXTSemaphore.GL_LAYOUT_TRANSFER_SRC_EXT;
@@ -83,31 +83,50 @@ final class FrameTextureResource {
             copyNativeVulkan(source, motionVector);
             return;
         }
+        boolean renderSize = motionVector || source.getTextureFormat().isDepth();
+        copyFrom(source, motionVector,
+                renderSize ? RenderHandlerManager.getRenderWidth() : source.getWidth(),
+                renderSize ? RenderHandlerManager.getRenderHeight() : source.getHeight(), null);
+    }
+
+    void copyFrom(ITexture source, boolean motionVector, int width, int height,
+                  @Nullable String motionVectorPreprocessingFunction) {
+        copyFrom(source, motionVector, width, height, width, height, motionVectorPreprocessingFunction, false);
+    }
+
+    void copyInputFrom(ITexture source, boolean motionVector, int renderWidth, int renderHeight,
+                       int outputWidth, int outputHeight, @Nullable String preprocessing) {
+        copyFrom(source, motionVector, renderWidth, renderHeight, outputWidth, outputHeight, preprocessing, true);
+    }
+
+    private void copyFrom(ITexture source, boolean motionVector, int width, int height,
+                          int outputWidth, int outputHeight, @Nullable String motionVectorPreprocessingFunction,
+                          boolean inputCapture) {
+        requireTexture2D(source);
+        FrameInputExtent extent = FrameInputExtent.fromRenderArea(
+                width, height, source.getWidth(), source.getHeight());
         TextureFormat format = source.getTextureFormat().isDepth()
                 ? TextureFormat.R32F
                 : source.getTextureFormat();
-        if (motionVector || source.getTextureFormat().isDepth()) {
-            ensureOwned(
-                    RenderHandlerManager.getRenderWidth(),
-                    RenderHandlerManager.getRenderHeight(),
-                    format
-            );
-        } else {
-            ensureOwned(
-                    source.getWidth(),
-                    source.getHeight(),
-                    format
-            );
-        }
+        ensureOwned(outputWidth, outputHeight, format);
         awaitOwnedRelease();
         PerformanceTracker.push(PerformanceTracker.GL_CAPTURE_FLIP);
         try (
                 GlState ignored = new GlState(
                         GlState.STATE_PROGRAM | GlState.STATE_ACTIVE_TEXTURE | GlState.STATE_TEXTURES,
-                        CAPTURE_FLIP_TEXTURE_UNITS)
+                        !inputCapture && motionVector && motionVectorPreprocessingFunction != null
+                                ? 5 : CAPTURE_FLIP_TEXTURE_UNITS)
         ) {
-            if (motionVector) {
-                InteropResourcesPreprocessor.flipMotionVectorY(source, glTexture);
+            if (inputCapture) {
+                InteropResourcesPreprocessor.captureFrameGenerationInput(source, glTexture,
+                        extent.width(), extent.height(), motionVector, motionVectorPreprocessingFunction);
+            } else if (motionVector) {
+                if (motionVectorPreprocessingFunction == null) {
+                    InteropResourcesPreprocessor.flipMotionVectorY(source, glTexture);
+                } else {
+                    InteropResourcesPreprocessor.processMotionVector(source, glTexture,
+                            motionVectorPreprocessingFunction, true);
+                }
             } else {
                 InteropResourcesPreprocessor.flipY(source, glTexture);
             }
@@ -140,6 +159,8 @@ final class FrameTextureResource {
             destroyOwned();
         }
         vkTexture = borrowedVkTexture;
+        // publishCaptureInputs signals this resource from GL in this layout.
+        vkTexture.setCurrentLayout(org.lwjgl.vulkan.VK10.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         glTexture = borrowedGlTexture;
         ready = borrowedReady;
         release = borrowedRelease;

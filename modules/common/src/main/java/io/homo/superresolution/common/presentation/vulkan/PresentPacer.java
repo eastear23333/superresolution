@@ -37,9 +37,13 @@ final class PresentPacer {
     private static final int MAX_TRACKED_BATCH_SIZE = 8;
     private static final long PRESENT_BLOCK_AVERAGE_DIVISOR = 16L;
     private static final long MIN_PRESENT_BLOCK_SAMPLE_CAP_NANOS = 1_000_000L;
+    private static final long QUEUED_SUCCESSOR_CATCH_UP_DIVISOR = 4L;
 
     private final AsyncFramePresenter.NanoClock clock;
     private final LongConsumer deadlineWaiter;
+    // Only accessed by the dedicated presentation thread.
+    private WindowsPresentTimer windowsTimer;
+    private boolean triedWindowsTimer;
     private final ThreadLocal<PhaseStarts> phaseStarts =
             ThreadLocal.withInitial(PhaseStarts::new);
     private final AtomicLongArray lastPhaseDurations = new AtomicLongArray(Phase.values().length);
@@ -52,6 +56,8 @@ final class PresentPacer {
     // Running average of how long each position's vkQueuePresentKHR blocked, per batch size;
     // -1 until measured. Present thread only.
     private final long[][] presentBlockNanos = newPresentBlockAverages();
+    private long previousProviderRealPresent;
+    private long providerTimelineCatchUpNanos;
 
     PresentPacer(AsyncFramePresenter.NanoClock clock) {
         this.clock = clock;
@@ -121,7 +127,38 @@ final class PresentPacer {
         presentIntervalNanos = backlogFrames <= 0 ? intervalNanos
                 : backlogFrames == 1 ? intervalNanos * BACKLOG_ONE_FRAME_INTERVAL_NUMERATOR / 4L
                 : intervalNanos / 2L;
-        beginBatch(waited, pacingEnabled, generatedCount);
+        beginBatch(waited, pacingEnabled, generatedCount, false);
+    }
+
+    void beginPresentFrameBatch(
+            boolean waited, boolean pacingEnabled, int generatedCount, long intervalNanos,
+            boolean continuousCadence
+    ) {
+        beginPhase(Phase.PRESENT_FRAME_BATCH);
+        if (continuousCadence && previousPacingEnabled && previousGeneratedCount != generatedCount) {
+            nextDeadlineNanos += intervalNanos - presentIntervalNanos;
+        }
+        presentIntervalNanos = intervalNanos;
+        beginBatch(waited, pacingEnabled, generatedCount, continuousCadence);
+    }
+
+    long providerTimelineStart(long intervalNanos, boolean continuousCadence, boolean successorQueued) {
+        providerTimelineCatchUpNanos = 0;
+        long now = clock.nanoTime();
+        long catchUp = successorQueued ? intervalNanos / QUEUED_SUCCESSOR_CATCH_UP_DIVISOR : 0;
+        return continuousCadence && previousProviderRealPresent != 0
+                ? Math.max(now, previousProviderRealPresent + intervalNanos - catchUp) : now;
+    }
+
+    long providerTimelineDeadline(long start, long phaseOffset, long intervalNanos, boolean successorQueued) {
+        if (phaseOffset > 0 && successorQueued) {
+            providerTimelineCatchUpNanos += intervalNanos / QUEUED_SUCCESSOR_CATCH_UP_DIVISOR;
+        }
+        return Math.max(clock.nanoTime(), start + phaseOffset - providerTimelineCatchUpNanos);
+    }
+
+    void providerRealPresented(boolean continuousCadence) {
+        previousProviderRealPresent = continuousCadence ? clock.nanoTime() : 0;
     }
 
     void endPresentFrameBatch() {
@@ -207,6 +244,38 @@ final class PresentPacer {
         return Math.max(0L, Math.min(averages[position] - averages[0], presentIntervalNanos / 2L));
     }
 
+    void sleepAtPresentGeneratedFrame() {
+        sleepAtPresentGeneratedFrame(false);
+    }
+
+    void sleepAtPresentGeneratedFrame(boolean successorQueued) {
+        awaitNextImage(successorQueued);
+    }
+
+    void sleepAtPresentRealFrame() {
+        sleepAtPresentRealFrame(false);
+    }
+
+    void sleepAtPresentRealFrame(boolean successorQueued) {
+        awaitNextImage(successorQueued);
+    }
+
+    long presentationTimeNanos() {
+        return clock.nanoTime();
+    }
+
+    void awaitPresentationDeadline(long deadline) {
+        deadlineWaiter.accept(deadline);
+    }
+
+    void closePresentationTimer() {
+        if (windowsTimer != null) {
+            windowsTimer.close();
+            windowsTimer = null;
+        }
+        triedWindowsTimer = false;
+    }
+
     long lastPhaseDurationNanos(Phase phase) {
         return lastPhaseDurations.get(phase.ordinal());
     }
@@ -215,9 +284,12 @@ final class PresentPacer {
         nextDeadlineNanos = 0L;
         previousPacingEnabled = false;
         previousGeneratedCount = -1;
+        previousProviderRealPresent = 0;
+        providerTimelineCatchUpNanos = 0;
     }
 
-    private void beginBatch(boolean waited, boolean pacingEnabled, int generatedCount) {
+    private void beginBatch(boolean waited, boolean pacingEnabled, int generatedCount,
+                            boolean continuousCadence) {
         long now = clock.nanoTime();
         if (!pacingEnabled) {
             nextDeadlineNanos = 0L;
@@ -227,7 +299,7 @@ final class PresentPacer {
         }
         boolean resetTimeline = waited
                 || !previousPacingEnabled
-                || previousGeneratedCount != generatedCount
+                || (!continuousCadence && previousGeneratedCount != generatedCount)
                 || nextDeadlineNanos == 0L;
         if (resetTimeline) {
             nextDeadlineNanos = now;
@@ -251,14 +323,31 @@ final class PresentPacer {
         return averages;
     }
 
+    private void awaitNextImage(boolean successorQueued) {
+        if (nextDeadlineNanos != 0L) {
+            if (successorQueued) {
+                nextDeadlineNanos = Math.max(clock.nanoTime(),
+                        nextDeadlineNanos - presentIntervalNanos / QUEUED_SUCCESSOR_CATCH_UP_DIVISOR);
+            }
+            deadlineWaiter.accept(nextDeadlineNanos);
+        }
+    }
+
     private void sleepUntil(long targetNanos) {
+        if (!triedWindowsTimer && targetNanos - clock.nanoTime() > FINAL_SPIN_WINDOW_NANOS) {
+            triedWindowsTimer = true;
+            windowsTimer = WindowsPresentTimer.tryCreate();
+        }
         while (true) {
             long remaining = targetNanos - clock.nanoTime();
             if (remaining <= 0L) {
                 return;
             }
             if (remaining > FINAL_SPIN_WINDOW_NANOS) {
-                LockSupport.parkNanos(remaining - FINAL_SPIN_WINDOW_NANOS);
+                long sleep = remaining - FINAL_SPIN_WINDOW_NANOS;
+                if (windowsTimer == null || !windowsTimer.parkNanos(sleep)) {
+                    LockSupport.parkNanos(Math.max(0L, targetNanos - clock.nanoTime() - FINAL_SPIN_WINDOW_NANOS));
+                }
             } else {
                 Thread.onSpinWait();
             }

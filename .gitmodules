@@ -15,4 +15,4 @@
 	url = https://github.com/NVIDIA/DLSS
 [submodule "modules/wisteria"]
 	path = modules/wisteria
-	url = https://github.com/IReallyWantToSleep/Wisteria
+	url = https://github.com/eastear23333/Wisteria.git

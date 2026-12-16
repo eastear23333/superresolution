@@ -468,19 +468,34 @@ public final class OpenGLToVulkanInterop implements InteropImplementation<Vulkan
             return;
         }
 
-        if (!flipInteropResourcesY) {
+        if (FrameGeneration.capturesInputsAtOutputResolution()) {
+            FrameCaptureManager.captureUpscaleInputs(dispatchResource, true);
+            return;
+        }
+        boolean sourceResolution = FrameGeneration.capturesInputsAtSourceResolution();
+        boolean matchesRenderArea = (!hasDepth || matchesRenderArea(inFlight.vulkan(Depth), dispatchResource))
+                && (!hasMotionVectors || matchesRenderArea(inFlight.vulkan(MotionVectors), dispatchResource));
+        if (!flipInteropResourcesY || (sourceResolution && !matchesRenderArea)) {
             // Keep the shared upscaler inputs untouched; only FG gets the capture copies' Y correction.
             InputResourceSet inputs = dispatchResource.resources();
             FrameCaptureManager.captureCopiedVulkanInputs(
                     dispatchResource.frameCount(),
+                    dispatchResource.renderWidth(),
+                    dispatchResource.renderHeight(),
                     hasDepth ? inputs.get(InputResourceType.Depth) : null,
-                    hasMotionVectors ? inputs.get(InputResourceType.MotionVectors) : null
+                    hasMotionVectors ? inputs.get(InputResourceType.MotionVectors) : null,
+                    sourceResolution,
+                    sourceResolution
+                            ? SRWorkModeManager.getCurrentState().motionVectorPreprocessingFunction()
+                            : null
             );
             return;
         }
 
         FrameResources captureFrame = FrameCaptureManager.captureVulkanInputs(
                 dispatchResource.frameCount(),
+                dispatchResource.renderWidth(),
+                dispatchResource.renderHeight(),
                 hasDepth ? inFlight.vulkan(Depth) : null,
                 hasDepth ? inFlight.openGl(Depth) : null,
                 hasDepth ? inFlight.captureDepthReady : null,
@@ -516,6 +531,10 @@ public final class OpenGLToVulkanInterop implements InteropImplementation<Vulkan
             inFlight.captureMotionPending = true;
         }
 
+    }
+
+    private static boolean matchesRenderArea(ITexture texture, DispatchResource dispatch) {
+        return texture.getWidth() == dispatch.renderWidth() && texture.getHeight() == dispatch.renderHeight();
     }
 
     private void recordSupplementalTransfer(ICommandBuffer commandBuffer, InteropResourceType type,

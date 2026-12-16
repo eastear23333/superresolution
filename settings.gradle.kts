@@ -99,15 +99,19 @@ if (!nativeOnlyMode) {
     }
 
     val wisteriaDir = file("modules/wisteria")
-    if (wisteriaDir.resolve("gradle.properties").isFile && wisteriaDir.resolve("common/src").isDirectory) {
+    val wisteriaSource = providers.gradleProperty("wisteria_source_dir").orNull
+        ?.let { file(it).canonicalFile } ?: wisteriaDir
+    gradle.extensions.extraProperties["wisteriaSourceDir"] = wisteriaSource
+    if (wisteriaSource.resolve("gradle.properties").isFile && wisteriaSource.resolve("common/src").isDirectory) {
         for (module in listOf("common") + platforms) {
             val name = "wisteria-$module"
             include(name)
             project(":$name").apply {
-                projectDir = wisteriaDir.resolve(module)
+                projectDir = wisteriaSource.resolve(module)
                 // Wisteria 仅作为 SR 子项目构建，构建脚本由 SR 根工程统一管理。
                 val script = if (module == "common") "common" else "loader"
-                buildFileName = "../../../gradle/wisteria-$script.gradle.kts"
+                buildFileName = projectDir.toPath().toAbsolutePath().normalize()
+                    .relativize(file("gradle/wisteria-$script.gradle.kts").toPath().toAbsolutePath().normalize()).toString()
             }
         }
     } else if (requestedTasks.any { it.removePrefix(":").startsWith("wisteria-") }) {

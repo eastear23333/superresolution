@@ -22,6 +22,7 @@ import io.homo.superresolution.api.registry.BackendGroup;
 import io.homo.superresolution.api.registry.lowlatency.LowLatencyBinding;
 import io.homo.superresolution.api.utils.Requirement;
 import io.homo.superresolution.common.config.special.SpecialConfigDescription;
+import io.homo.superresolution.common.framegeneration.FrameGenerationMode;
 import net.minecraft.network.chat.Component;
 
 import javax.annotation.Nullable;
@@ -42,6 +43,7 @@ public final class FrameGenerationDescription {
     private final LowLatencyBinding lowLatencyBinding;
     private final FrameGenerationExecutionModel executionModel;
     private final List<SpecialConfigDescription<?>> optionDescriptions;
+    private final List<ModeOption> modeOptions;
 
     private FrameGenerationDescription(Builder builder) {
         this.id = Objects.requireNonNull(builder.id, "id cannot be null");
@@ -62,6 +64,7 @@ public final class FrameGenerationDescription {
                 "executionModel cannot be null"
         );
         this.optionDescriptions = List.copyOf(builder.optionDescriptions);
+        this.modeOptions = List.copyOf(builder.modeOptions);
     }
 
     public static Builder builder() {
@@ -118,6 +121,18 @@ public final class FrameGenerationDescription {
         return optionDescriptions;
     }
 
+    /** Options shown immediately below the multiplier for the selected mode. */
+    public List<ModeOption> getModeOptions() {
+        return modeOptions;
+    }
+
+    public record ModeOption(FrameGenerationMode mode, SpecialConfigDescription<?> description) {
+        public ModeOption {
+            Objects.requireNonNull(mode, "mode cannot be null");
+            Objects.requireNonNull(description, "description cannot be null");
+        }
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) return true;
@@ -142,6 +157,7 @@ public final class FrameGenerationDescription {
         private FrameGenerationExecutionModel executionModel =
                 FrameGenerationExecutionModel.EXTERNAL_INTERPOSER;
         private final List<SpecialConfigDescription<?>> optionDescriptions = new ArrayList<>();
+        private final List<ModeOption> modeOptions = new ArrayList<>();
 
         public Builder id(String id) {
             this.id = id;
@@ -195,6 +211,11 @@ public final class FrameGenerationDescription {
             if (optionDescription != null) {
                 this.optionDescriptions.add(optionDescription);
             }
+            return this;
+        }
+
+        public Builder addModeOption(FrameGenerationMode mode, SpecialConfigDescription<?> optionDescription) {
+            this.modeOptions.add(new ModeOption(mode, optionDescription));
             return this;
         }
 

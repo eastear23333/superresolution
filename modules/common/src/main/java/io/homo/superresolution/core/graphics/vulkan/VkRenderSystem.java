@@ -52,8 +52,8 @@ import static org.lwjgl.vulkan.KHRPresentId2.VK_KHR_PRESENT_ID_2_EXTENSION_NAME;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK11.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
 import static org.lwjgl.vulkan.VK11.vkGetPhysicalDeviceFeatures2;
-import static org.lwjgl.vulkan.VK12.VK_API_VERSION_1_2;
 import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+import static org.lwjgl.vulkan.VK13.VK_API_VERSION_1_3;
 
 public class VkRenderSystem implements IRenderSystem {
     public static final Logger LOGGER = LoggerFactory.getLogger("SuperResolution/Vulkan");
@@ -61,8 +61,6 @@ public class VkRenderSystem implements IRenderSystem {
              Platform.currentPlatform.isDevelopmentEnvironment() ||
                       SuperResolutionConfig.isEnableDebug()
     );
-    private static final int DEFAULT_API_VERSION = VK_API_VERSION_1_2;
-
     private final List<String> instanceExtensions = new ArrayList<>();
     private final List<String> deviceExtensions = new ArrayList<>();
     protected VulkanValidationLayers validationLayers;
@@ -248,7 +246,7 @@ public class VkRenderSystem implements IRenderSystem {
         try (MemoryStack stack = stackPush()) {
             VkApplicationInfo appInfo = VkApplicationInfo.calloc(stack)
                     .sType(VK_STRUCTURE_TYPE_APPLICATION_INFO)
-                    .apiVersion(DEFAULT_API_VERSION)
+                    .apiVersion(Math.min(VK.getInstanceVersionSupported(), VK_API_VERSION_1_3))
                     .pEngineName(memUTF8("Engine"))
                     .engineVersion(VK_MAKE_VERSION(0, 1, 0))
                     .pApplicationName(memUTF8("App"))
@@ -361,6 +359,14 @@ public class VkRenderSystem implements IRenderSystem {
                     LOGGER.warn("Extension {} is not supported by the current physical device; skipping it", ext);
                 }
             }
+            VkPhysicalDeviceProperties physicalProperties = VkPhysicalDeviceProperties.calloc(stack);
+            vkGetPhysicalDeviceProperties(physicalDevice, physicalProperties);
+            boolean core13 = VK.getInstanceVersionSupported() >= VK_API_VERSION_1_3
+                    && physicalProperties.apiVersion() >= VK_API_VERSION_1_3;
+            boolean hasCooperativeMatrix = core13 && supportedDeviceExts.contains(
+                    KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+            boolean hasIntegerDotProduct = core13 || enableDeviceExts.contains(
+                    KHRShaderIntegerDotProduct.VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
 
             VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutableDescriptorTypeFeaturesEXT =
                     VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT.calloc(stack)
@@ -372,7 +378,8 @@ public class VkRenderSystem implements IRenderSystem {
                     VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR.calloc(stack)
                             .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR)
                             .pNext(privateDataFeatures.address());
-            mutableDescriptorTypeFeaturesEXT.pNext(shaderIntegerDotProductFeaturesKHR.address());
+            mutableDescriptorTypeFeaturesEXT.pNext(hasIntegerDotProduct
+                    ? shaderIntegerDotProductFeaturesKHR.address() : privateDataFeatures.address());
 
             VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRenderingFeatures =
                     VkPhysicalDeviceDynamicRenderingFeaturesKHR.calloc(stack)
@@ -423,6 +430,18 @@ public class VkRenderSystem implements IRenderSystem {
                 derivatives.pNext(featureQueryChain);
                 featureQueryChain = subgroup.pNext(derivatives.address()).address();
             }
+            var imageRobustness = VkPhysicalDeviceImageRobustnessFeatures.calloc(stack).sType$Default();
+            var maintenance4 = VkPhysicalDeviceMaintenance4Features.calloc(stack).sType$Default();
+            var cooperativeMatrix = VkPhysicalDeviceCooperativeMatrixFeaturesKHR.calloc(stack).sType$Default();
+            if (core13) {
+                imageRobustness.pNext(featureQueryChain);
+                maintenance4.pNext(imageRobustness.address());
+                featureQueryChain = maintenance4.address();
+            }
+            if (hasCooperativeMatrix) {
+                cooperativeMatrix.pNext(featureQueryChain);
+                featureQueryChain = cooperativeMatrix.address();
+            }
             if (hasSynchronization2Extension) {
                 synchronization2Features.pNext(featureQueryChain);
                 featureQueryChain = synchronization2Features.address();
@@ -455,6 +474,13 @@ public class VkRenderSystem implements IRenderSystem {
                     .pNext(features12.address());
 
             vkGetPhysicalDeviceFeatures2(physicalDevice, features2);
+            boolean enableCooperativeMatrix = hasCooperativeMatrix && cooperativeMatrix.cooperativeMatrix();
+            if (enableCooperativeMatrix) {
+                String extension = KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+                if (!enableDeviceExts.contains(extension)) {
+                    enableDeviceExts.add(extension);
+                }
+            }
 
             boolean deviceSupportsMutableDescriptor = mutableDescriptorTypeFeaturesEXT.mutableDescriptorType();
             boolean deviceSupportsShaderInt8 = features12.shaderInt8();
@@ -533,7 +559,8 @@ public class VkRenderSystem implements IRenderSystem {
                             .sType(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR)
                             .pNext(devicePrivateDataFeatures.address())
                             .shaderIntegerDotProduct(deviceSupportsShaderIntegerDotProduct);
-            deviceMutableFeatures.pNext(deviceShaderIntFeatures.address());
+            deviceMutableFeatures.pNext(hasIntegerDotProduct
+                    ? deviceShaderIntFeatures.address() : devicePrivateDataFeatures.address());
 
             VkPhysicalDeviceDynamicRenderingFeaturesKHR deviceDynamicRenderingFeatures =
                     VkPhysicalDeviceDynamicRenderingFeaturesKHR.calloc(stack)
@@ -552,6 +579,15 @@ public class VkRenderSystem implements IRenderSystem {
             if (fsr4FeaturesEnabled) {
                 derivatives.computeDerivativeGroupQuads(false).pNext(deviceFeatureChain);
                 deviceFeatureChain = subgroup.computeFullSubgroups(false).pNext(derivatives.address()).address();
+            }
+            if (core13) {
+                imageRobustness.pNext(deviceFeatureChain);
+                maintenance4.pNext(imageRobustness.address());
+                deviceFeatureChain = maintenance4.address();
+            }
+            if (enableCooperativeMatrix) {
+                cooperativeMatrix.cooperativeMatrixRobustBufferAccess(false).pNext(deviceFeatureChain);
+                deviceFeatureChain = cooperativeMatrix.address();
             }
             if (deviceSupportsSynchronization2) {
                 VkPhysicalDeviceSynchronization2FeaturesKHR deviceSynchronization2Features =
@@ -603,6 +639,9 @@ public class VkRenderSystem implements IRenderSystem {
                     .pNext(deviceFeatureChain)
                     .shaderFloat16(deviceSupportsShaderFloat16)
                     .shaderInt8(deviceSupportsShaderInt8)
+                    .storageBuffer8BitAccess(features12.storageBuffer8BitAccess())
+                    .vulkanMemoryModel(features12.vulkanMemoryModel())
+                    .vulkanMemoryModelDeviceScope(features12.vulkanMemoryModelDeviceScope())
                     .bufferDeviceAddress(deviceSupportsBufferDeviceAddress)
                     .timelineSemaphore(deviceSupportsTimelineSemaphore)
                     .descriptorBindingPartiallyBound(fsr4FeaturesEnabled)
@@ -665,6 +704,18 @@ public class VkRenderSystem implements IRenderSystem {
                     createPresentQueue,
                     asyncDispatchCapabilities
             );
+            // xefg-vk/include/xess_fg.h. Only advertise features enabled above.
+            vulkanDevice.setEnabledFrameGenerationFeatures(core13
+                    ? (deviceSupportsShaderIntegerDotProduct ? 1L : 0)
+                    | (deviceSupportsShaderInt8 ? 1L << 1 : 0)
+                    | (deviceSupportsShaderStorageImageWriteWithoutFormat ? 1L << 2 : 0)
+                    | (imageRobustness.robustImageAccess() ? 1L << 3 : 0)
+                    | (maintenance4.maintenance4() ? 1L << 4 : 0)
+                    | (enableCooperativeMatrix ? 1L << 5 : 0)
+                    | (deviceFeatures12.vulkanMemoryModel() ? 1L << 6 : 0)
+                    | (deviceFeatures12.storageBuffer8BitAccess() ? 1L << 7 : 0)
+                    | (deviceFeatures12.vulkanMemoryModelDeviceScope() ? 1L << 8 : 0)
+                    : 0L);
 #if MC_VER >= MC_26_1
             presentId2Enabled = deviceSupportsPresentId2;
             presentTimingEnabled = deviceSupportsPresentTiming

@@ -22,6 +22,8 @@ import io.homo.superresolution.common.presentation.capture.FrameResources;
 import io.homo.superresolution.core.graphics.vulkan.VulkanDevice;
 
 import java.util.Objects;
+import java.util.function.LongSupplier;
+import java.util.function.LongUnaryOperator;
 
 public record FrameGenerationDispatchInput(
         FrameResources frameResources,
@@ -30,8 +32,21 @@ public record FrameGenerationDispatchInput(
         long[] dispatchCommandBuffers,
         int outputWidth,
         int outputHeight,
-        int outputFormat
+        int outputFormat,
+        Prepass prepass
 ) {
+    @FunctionalInterface
+    public interface Prepass {
+        /** Records, submits and executes an external GPU prepass. Its completion semaphore
+         * is consumed by the first output submission. Zero means no usable output. */
+        long submit(LongUnaryOperator record, LongSupplier execute);
+    }
+
+    public FrameGenerationDispatchInput(FrameResources resources, ProviderInputSnapshot snapshot,
+                                        VulkanDevice device, long[] buffers, int width, int height, int format) {
+        this(resources, snapshot, device, buffers, width, height, format, null);
+    }
+
     public FrameGenerationDispatchInput {
         frameResources = Objects.requireNonNull(frameResources, "frameResources cannot be null");
         providerInputSnapshot = Objects.requireNonNull(

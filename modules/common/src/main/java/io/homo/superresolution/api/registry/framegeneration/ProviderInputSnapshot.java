@@ -42,6 +42,11 @@ public interface ProviderInputSnapshot {
 
     boolean historyResetRequested();
 
+    /** Allows the worker to reduce a variable batch to the current surface capacity. */
+    default boolean hasDynamicGeneratedFrameCount() {
+        return false;
+    }
+
     static ProviderInputSnapshot of(
             String providerId,
             int logicalFrameIndex,

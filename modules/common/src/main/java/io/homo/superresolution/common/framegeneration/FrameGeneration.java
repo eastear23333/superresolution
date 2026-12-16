@@ -194,6 +194,27 @@ public final class FrameGeneration {
                 : captureProviderInputSnapshotForFrame(providerId, frameResources);
     }
 
+    /** Whether the active application-managed provider needs exact pre-upscale input dimensions. */
+    public static synchronized boolean capturesInputsAtSourceResolution() {
+        if (!initialized || !frameGenerationConfigured()) {
+            return false;
+        }
+        ProviderSelection selection = activeProviderSelection();
+        return selection != null
+                && selection.executionModel() == FrameGenerationExecutionModel.APPLICATION_MANAGED_ASYNC
+                && selection.provider().capturesInputsAtSourceResolution();
+    }
+
+    public static synchronized boolean capturesInputsAtOutputResolution() {
+        if (!initialized || !frameGenerationConfigured()) {
+            return false;
+        }
+        ProviderSelection selection = activeProviderSelection();
+        return selection != null
+                && selection.executionModel() == FrameGenerationExecutionModel.APPLICATION_MANAGED_ASYNC
+                && selection.provider().capturesInputsAtOutputResolution();
+    }
+
     /**
      * Captures inputs only when the active provider still matches the presenter
      * lifecycle that requested the snapshot.
@@ -323,12 +344,69 @@ public final class FrameGeneration {
         return provider == null ? 0 : provider.presentationManagedGeneratedFrameCount(mode);
     }
 
+    public static synchronized int runtimeGeneratedFrameCount() {
+        FrameGenerationProvider provider = activeProvider();
+        FrameGenerationMode mode = displayedModeWith(provider);
+        return provider == null ? mode.generatedFrameCount() : provider.runtimeGeneratedFrameCount(mode);
+    }
+
+    public static void onGeneratedFrameCountSubmitted(String providerId, int generatedCount) {
+        FrameGenerationProvider provider;
+        synchronized (FrameGeneration.class) {
+            provider = providers.get(providerId);
+        }
+        if (provider != null) {
+            provider.onGeneratedFrameCountSubmitted(generatedCount);
+        }
+    }
+
     public static synchronized boolean isSupported() {
         return presentationDependenciesSatisfied() && isSupportedWith(activeProvider());
     }
 
     public static boolean isFrameGenerationEnabled() {
         return displayedMode().isEnabled();
+    }
+
+    public static synchronized boolean prefersHostFrameRateStabilization() {
+        FrameGenerationProvider provider = activeProvider();
+        return provider != null && provider.prefersHostFrameRateStabilization();
+    }
+
+    public static synchronized boolean prefersHostAutoFrameLimit() {
+        FrameGenerationProvider provider = activeProvider();
+        return frameGenerationConfigured() && displayedModeWith(provider) == FrameGenerationMode.AUTO
+                && provider != null && provider.prefersHostAutoFrameLimit();
+    }
+
+    /** Target displayed FPS requested by the active provider-owned Auto mode, or zero. */
+    public static synchronized int hostAutoFrameRateLimit() {
+        FrameGenerationProvider provider = activeProvider();
+        if (!frameGenerationConfigured() || displayedModeWith(provider) != FrameGenerationMode.AUTO
+                || provider == null || !provider.prefersHostAutoFrameLimit()) {
+            return 0;
+        }
+        return Math.max(0, provider.hostAutoFrameRateLimit());
+    }
+
+    public static synchronized int hostAutoFrameCapGeneratedCount() {
+        FrameGenerationProvider provider = activeProvider();
+        return provider == null ? 0 : Math.max(0, provider.hostAutoFrameCapGeneratedCount());
+    }
+
+    public static synchronized void onHostFrameCapWait(long waitNanos) {
+        FrameGenerationProvider provider = activeProvider();
+        if (waitNanos > 0 && frameGenerationConfigured()
+                && displayedModeWith(provider) == FrameGenerationMode.AUTO
+                && provider != null && provider.prefersHostAutoFrameLimit()) {
+            provider.onHostFrameCapWait(waitNanos);
+        }
+    }
+
+    public static synchronized boolean allowsHighMultiplierPresentationOverlap(String providerId) {
+        ProviderSelection selection = activeProviderSelection();
+        return selection != null && selection.id().equals(providerId)
+                && selection.provider().allowsHighMultiplierPresentationOverlap();
     }
 
     public static synchronized void setFrameGenerationMode(FrameGenerationMode mode) {
@@ -550,9 +628,7 @@ public final class FrameGeneration {
             return null;
         }
         String preferredBackendId = SuperResolutionConfig.getFrameGenerationBackend();
-        boolean preferredAuto = preferredBackendId == null
-                || preferredBackendId.isBlank()
-                || FrameGenerationDescriptions.BACKEND_AUTO_ID.equals(preferredBackendId);
+        boolean preferredAuto = BackendNegotiator.useAutomaticBackendPreference(fgGroupId, preferredBackendId);
         List<FrameGenerationDescription> candidates = new ArrayList<>();
         for (FrameGenerationDescription description
                 : FrameGenerationRegistry.getDescriptions().values()) {

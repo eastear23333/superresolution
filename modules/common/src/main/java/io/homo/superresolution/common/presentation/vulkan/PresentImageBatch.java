@@ -33,12 +33,14 @@ final class PresentImageBatch {
     private final List<PresentImage> images;
     private final VulkanSwapchain.PresentationConfiguration configuration;
     private final long intervalNanos;
+    private final @Nullable long[] presentationOffsets;
     private final boolean pacingEnabled;
     private final @Nullable FrameGenerationProviderOutput providerOutput;
     private final FrameGenerationDispatchCompletion providerCompletion;
     private final GpuReadyFences gpuReadyFences;
     private final @Nullable FrameGenerationDispatchResult.HistoryDisposition historyDisposition;
     private final boolean captureReleasedByGeneration;
+    private final boolean captureReadyConsumed;
     private final long[] captureReleaseSemaphores;
 
     PresentImageBatch(
@@ -52,7 +54,9 @@ final class PresentImageBatch {
             FrameGenerationProviderOutput providerOutput,
             GpuReadyFences gpuReadyFences,
             @Nullable
-            FrameGenerationDispatchResult.HistoryDisposition historyDisposition
+            FrameGenerationDispatchResult.HistoryDisposition historyDisposition,
+            @Nullable long[] presentationOffsets,
+            boolean captureReadyConsumed
     ) {
         this.images = List.copyOf(images);
         if (this.images.isEmpty()
@@ -68,6 +72,7 @@ final class PresentImageBatch {
         this.batchId = batchId;
         this.configuration = configuration;
         this.intervalNanos = intervalNanos;
+        this.presentationOffsets = pacingEnabled ? presentationOffsets : null;
         this.pacingEnabled = pacingEnabled;
         this.providerOutput = providerOutput;
         this.providerCompletion = providerOutput == null
@@ -76,6 +81,7 @@ final class PresentImageBatch {
         this.gpuReadyFences = gpuReadyFences;
         this.historyDisposition = historyDisposition;
         this.captureReleasedByGeneration = providerOutput != null && providerOutput.realOutput() != null;
+        this.captureReadyConsumed = captureReadyConsumed;
         // Snapshot before the capture ring can reuse a provider-real frame's inputs.
         this.captureReleaseSemaphores = work.frameResources().releaseSemaphores();
     }
@@ -125,6 +131,10 @@ final class PresentImageBatch {
         return pacingEnabled;
     }
 
+    @Nullable long[] presentationOffsets() {
+        return presentationOffsets;
+    }
+
     @Nullable
     FrameGenerationProviderOutput output() {
         return providerOutput;
@@ -145,6 +155,10 @@ final class PresentImageBatch {
 
     boolean captureReleasedByGeneration() {
         return captureReleasedByGeneration;
+    }
+
+    long[] unconsumedCaptureWaits() {
+        return captureReadyConsumed ? new long[0] : frameResources().readySemaphores();
     }
 
     long[] captureReleaseSemaphores() {

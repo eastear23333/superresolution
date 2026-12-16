@@ -13,6 +13,10 @@
 
 在Minecraft中内置超分辨率算法，以提升性能/画质
 
+## XeSS Vulkan 帧生成
+
+本分支的 `modules/wisteria` 子模块固定到配套的 XeSS 集成提交。初始化子模块后，按 [Wisteria 构建说明](https://github.com/eastear23333/Wisteria/tree/XeSS-Vulkan#构建-xess-vulkan) 提供 XeSS FG SDK 的 `libxess_fg_vulkan.dll`；DLL 不随 Git 仓库分发。
+
 # 支持的算法
 
 * FSR1

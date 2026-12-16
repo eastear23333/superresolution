@@ -77,6 +77,7 @@ public class VulkanDevice implements IDevice {
     private final VkInstance instance;
     private final VkPhysicalDevice physicalDevice;
     private final VkDevice device;
+    private long enabledFrameGenerationFeatures;
     private VulkanQueue mainQueue;
     private final VulkanQueue frameGenerationQueue;
     private final VulkanQueue presentQueue;
@@ -748,6 +749,15 @@ public class VulkanDevice implements IDevice {
 
     public VkDevice getVkDevice() {
         return device;
+    }
+
+    /** Logical-device feature mask in the XeSS Vulkan integration ABI order. */
+    public long enabledFrameGenerationFeatures() {
+        return enabledFrameGenerationFeatures;
+    }
+
+    void setEnabledFrameGenerationFeatures(long features) {
+        enabledFrameGenerationFeatures = features;
     }
 
     public void setDebugName(int objectType, long handle, String label) {

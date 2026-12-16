@@ -668,6 +668,10 @@ public class ConfigPageContext {
         OptionRequirement combinedEnableRequirement = enableRequirement == null
                 ? configEnableRequirement
                 : OptionRequirement.all(configEnableRequirement, enableRequirement);
+        OptionRequirement optionDisplayRequirement = desc::isDisplayed;
+        OptionRequirement combinedDisplayRequirement = displayRequirement == null
+                ? optionDisplayRequirement
+                : OptionRequirement.all(displayRequirement, optionDisplayRequirement);
 
         switch (desc.getType()) {
             case BOOLEAN: {
@@ -682,11 +686,12 @@ public class ConfigPageContext {
                     opt.setDescription(Text.literal(tooltip.get().getString()));
                 }
                 opt.setEnableRequirement(combinedEnableRequirement);
-                if (displayRequirement != null) {
-                    opt.setDisplayRequirement(displayRequirement);
-                }
+                opt.setDisplayRequirement(combinedDisplayRequirement);
                 opt.setRequireRestartGame(boolDesc.isRequiresRestartGame());
-                opt.build();
+                var entry = opt.build();
+                if (boolDesc.hasValueSupplier()) {
+                    entry.setValueSupplier(boolDesc::getValue);
+                }
                 break;
             }
             case ENUM: {
@@ -729,9 +734,7 @@ public class ConfigPageContext {
                     opt.setDescription(Text.literal(tooltip.get().getString()));
                 }
                 opt.setEnableRequirement(combinedEnableRequirement);
-                if (displayRequirement != null) {
-                    opt.setDisplayRequirement(displayRequirement);
-                }
+                opt.setDisplayRequirement(combinedDisplayRequirement);
                 opt.setRequireRestartGame(enumDesc.isRequiresRestartGame());
                 opt.build();
                 break;
@@ -744,7 +747,7 @@ public class ConfigPageContext {
                                 floatDesc.getValueRange().right(),
                                 floatDesc.getValueRange().left()
                         )
-                        .setStep(0.01)
+                        .setStep(floatDesc.getValueStep())
                         .setDefaultValue(() -> floatDesc.getDefaultValue())
                         .setSaveConsumer((v) -> {
                             floatDesc.getSaveConsumer().accept(v.floatValue());
@@ -753,7 +756,7 @@ public class ConfigPageContext {
                         });
                 if (floatDesc.isValueNameIsSupplier()) {
                     opt.setValueFormater(v ->
-                            floatDesc.getValueNameSupplierAsObject().apply(v)
+                            floatDesc.getValueNameSupplierAsObject().apply(v.floatValue())
                                     .map(c -> c.getString())
                                     .orElse(String.format("%.2f", v.doubleValue()))
                     );
@@ -764,9 +767,7 @@ public class ConfigPageContext {
                     opt.setDescription(Text.literal(tooltip.get().getString()));
                 }
                 opt.setEnableRequirement(combinedEnableRequirement);
-                if (displayRequirement != null) {
-                    opt.setDisplayRequirement(displayRequirement);
-                }
+                opt.setDisplayRequirement(combinedDisplayRequirement);
                 opt.setRequireRestartGame(floatDesc.isRequiresRestartGame());
                 opt.build();
                 break;

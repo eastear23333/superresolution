@@ -52,6 +52,45 @@ public interface FrameGenerationProvider {
     }
 
     /**
+     * Use host adaptive pacing instead of Reflex's driver minimum interval for
+     * the optional "stabilize frame rate" setting. This does not turn Reflex off.
+     */
+    default boolean prefersHostFrameRateStabilization() {
+        return false;
+    }
+
+    /** Use a measured host FPS cap in Auto mode so the selector can exclude its wait. */
+    default boolean prefersHostAutoFrameLimit() {
+        return false;
+    }
+
+    /**
+     * Target displayed FPS for provider-owned Auto mode. Zero means that the provider
+     * does not request a host frame cap. Super Resolution scales this output rate by
+     * the provider's host pacing multiplier and applies it independently of Reflex.
+     */
+    default int hostAutoFrameRateLimit() {
+        return 0;
+    }
+
+    /** Generated count for the last render-thread batch, independent of worker latency. */
+    default int hostAutoFrameCapGeneratedCount() {
+        return runtimeGeneratedFrameCount(FrameGenerationMode.AUTO);
+    }
+
+    /** Reports only explicit host FPS-cap waiting, on the render thread. */
+    default void onHostFrameCapWait(long waitNanos) {
+    }
+
+    /**
+     * Permit one queued X4–X6 batch while another is presenting. Providers must
+     * support two live output leases and the additional bounded queue latency.
+     */
+    default boolean allowsHighMultiplierPresentationOverlap() {
+        return false;
+    }
+
+    /**
      * One-time setup, called when frame generation initializes. Application-managed
      * providers must limit this to thread-agnostic setup; FG-thread-affine feature or
      * session creation belongs to async dispatch lifecycle.
@@ -84,6 +123,19 @@ public interface FrameGenerationProvider {
      * (e.g. a swapchain interposer), which tells the swapchain not to reserve images.
      */
     int presentationManagedGeneratedFrameCount(FrameGenerationMode mode);
+
+    /** Latest concrete count for a provider-owned Auto mode, used by frame limiting. */
+    default int runtimeGeneratedFrameCount(FrameGenerationMode mode) {
+        return mode.generatedFrameCount();
+    }
+
+    /**
+     * Reports the concrete count submitted by the async worker, including zero for
+     * real-only fallback. Called on FrameGenerationWorker after dispatch submission.
+     * Providers using this for frame limiting must publish the value thread-safely.
+     */
+    default void onGeneratedFrameCountSubmitted(int generatedCount) {
+    }
 
     /**
      * Backend-specific runtime prerequisites, checked in addition to the shared
@@ -123,6 +175,27 @@ public interface FrameGenerationProvider {
                 constants,
                 constants.reset() != 0
         );
+    }
+
+    /**
+     * Whether frame capture should use the selected upscaler's active render rectangle
+     * for depth and motion inputs, including work-mode motion-vector preprocessing.
+     * Capture copies texels without resampling; oversized backing textures are cropped
+     * to the dispatch render size. Compatible processed Vulkan inputs may be borrowed.
+     * The default preserves existing providers' capture behavior.
+     */
+    default boolean capturesInputsAtSourceResolution() {
+        return false;
+    }
+
+    /**
+     * Whether depth and motion capture must match the output extent. When the
+     * upscaler supplies smaller inputs, capture expands its active render region
+     * with point sampling and preserves normalized UV displacement.
+     * This takes precedence over {@link #capturesInputsAtSourceResolution()}.
+     */
+    default boolean capturesInputsAtOutputResolution() {
+        return false;
     }
 
     /**

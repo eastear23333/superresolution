@@ -35,6 +35,37 @@ public interface FrameGenerationProviderOutput extends AutoCloseable {
 
     boolean isReleased();
 
+    /** Whether recording another batch can overwrite descriptors used by this batch. */
+    default boolean requiresGpuCompletionBeforeNextDispatch() {
+        return false;
+    }
+
+    /**
+     * Optional presentation timeline in output order (generated frames then real).
+     * Offsets are relative to the first image becoming presentable. A null result
+     * leaves timing to the host. Called on the FG worker before queue submission.
+     */
+    default @Nullable long[] presentationOffsetsNanos(long realPeriodNanos) {
+        return null;
+    }
+
+    /**
+     * Allow shorter host-paced intervals when another complete batch is already queued.
+     * Does not opt into dropping or reordering images. Ignored with provider-owned timing.
+     */
+    default boolean allowsHostPacingBacklogDrain() {
+        return false;
+    }
+
+    /** Preserve the previous real-image deadline across variable-sized batches. */
+    default boolean maintainsPresentationCadence() {
+        return false;
+    }
+
+    /** Optional setup on the dedicated present thread when using provider timing. */
+    default void preparePresentationThread() {
+    }
+
     default void abort() {
         release();
     }

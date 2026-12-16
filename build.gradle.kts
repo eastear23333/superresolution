@@ -148,6 +148,8 @@ allprojects {
 }
 
 val srConfigsDir = file("$rootDir/configs")
+val wisteriaModuleRoot = gradle.extensions.extraProperties.properties["wisteriaSourceDir"] as? File
+    ?: file("modules/wisteria")
 val selectedMods = ReleaseMod.select(providers.gradleProperty("sr.mods").getOrElse("sr"))
 val buildsSr = ReleaseMod.SR in selectedMods
 val buildsWisteria = ReleaseMod.WISTERIA in selectedMods
@@ -207,8 +209,8 @@ if (srConfigsDir.exists()) {
                 val loaderDirs = if (module == "common") emptyList() else listOf(
                     "generated/jarJar", "mixin", "sourcesSets", "devlibs", "processIncludeJars",
                 )
-                val roots = if (buildsWisteria) listOf("modules", "modules/wisteria") else listOf("modules")
-                roots.flatMap { root -> (dirs + loaderDirs).map { File(rootDir, "$root/$module/$nestedOutput/$it") } }
+                val roots = if (buildsWisteria) listOf(file("modules"), wisteriaModuleRoot) else listOf(file("modules"))
+                roots.flatMap { root -> (dirs + loaderDirs).map { root.resolve("$module/$nestedOutput/$it") } }
             }
             delete(outputDirs)
         }
@@ -228,6 +230,10 @@ if (srConfigsDir.exists()) {
             startParameter.projectProperties["sr.nestedBuild"] = "true"
             startParameter.projectProperties["minecraft_version_config"] = versionName
             startParameter.projectProperties["is_vulkan"] = versionName.endsWith(".vk").toString()
+            listOf("wisteria_source_dir", "xess_fg_dll", "streamline_bin_dir", "streamline_version", "streamline_use_dev")
+                .forEach { key ->
+                    providers.gradleProperty(key).orNull?.let { value -> startParameter.projectProperties[key] = value }
+                }
             startParameter.excludedTaskNames.add(":native:build")
             startParameter.isContinueOnFailure = true
             startParameter.consoleOutput = ConsoleOutput.Plain
@@ -239,9 +245,9 @@ if (srConfigsDir.exists()) {
             dependsOn(nestedBuildTaskName)
             doLast {
                 selectedMods.forEach { mod ->
-                    val base = if (mod == ReleaseMod.SR) "modules" else "modules/wisteria"
+                    val base = if (mod == ReleaseMod.SR) file("modules") else wisteriaModuleRoot
                     val jars = platforms.map { platform ->
-                        val libsDir = file("$base/$platform/$nestedOutput/libs")
+                        val libsDir = base.resolve("$platform/$nestedOutput/libs")
                         val prefix = "${mod.modId}-$platform-$artifactMc-"
                         val candidates = fileTree(libsDir) {
                             include("$prefix*.jar")

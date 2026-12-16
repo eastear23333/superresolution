@@ -52,6 +52,8 @@ public final class FrameResources {
     private volatile long fence;
     private volatile long generation;
     private volatile int logicalFrameIndex;
+    private volatile int upscaleInputWidth;
+    private volatile int upscaleInputHeight;
     private volatile boolean unrecoverable;
     private volatile long dlssGInputCompletionSemaphore;
     private volatile long dlssGInputCompletionValue;
@@ -89,6 +91,8 @@ public final class FrameResources {
         awaitReusable();
         generation = newGeneration;
         logicalFrameIndex = newLogicalFrameIndex;
+        upscaleInputWidth = 0;
+        upscaleInputHeight = 0;
         finalColor.beginFrame();
         hudlessColor.beginFrame();
         depth.beginFrame();
@@ -144,6 +148,15 @@ public final class FrameResources {
         depth.copyFrom(source, false);
     }
 
+    void copyDepth(ITexture source, boolean sourceResolution) {
+        if (sourceResolution && !B3DVulkanBridge.isB3DVulkanBackend()) {
+            requireWritable();
+            depth.copyFrom(source, false, upscaleInputWidth, upscaleInputHeight, null);
+        } else {
+            copyDepth(source);
+        }
+    }
+
     void copyMotionVector(ITexture source) {
         requireWritable();
         trackCaptureSubmission();
@@ -160,6 +173,41 @@ public final class FrameResources {
         } else {
             depth.copyFrom(depthSource, false);
             motionVector.copyFrom(motionVectorSource, true);
+        }
+    }
+
+    void copyMotionVector(ITexture source, boolean sourceResolution) {
+        copyMotionVector(source, sourceResolution, null);
+    }
+
+    void copyMotionVector(ITexture source, boolean sourceResolution,
+                          @org.jetbrains.annotations.Nullable String preprocessingFunction) {
+        if (sourceResolution && !B3DVulkanBridge.isB3DVulkanBackend()) {
+            requireWritable();
+            motionVector.copyFrom(source, true, upscaleInputWidth, upscaleInputHeight, preprocessingFunction);
+        } else {
+            copyMotionVector(source);
+        }
+    }
+
+    void setUpscaleInputSize(int width, int height) {
+        requireWritable();
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("Upscale input dimensions must be positive");
+        }
+        upscaleInputWidth = width;
+        upscaleInputHeight = height;
+    }
+
+    void copyUpscaleInputs(ITexture sourceDepth, ITexture sourceMotion, int width, int height,
+                           @org.jetbrains.annotations.Nullable String preprocessing) {
+        requireWritable();
+        if (sourceDepth != null) {
+            depth.copyInputFrom(sourceDepth, false, upscaleInputWidth, upscaleInputHeight, width, height, null);
+        }
+        if (sourceMotion != null) {
+            motionVector.copyInputFrom(sourceMotion, true, upscaleInputWidth, upscaleInputHeight, width, height,
+                    preprocessing);
         }
     }
 
@@ -358,6 +406,14 @@ public final class FrameResources {
 
     public int logicalFrameIndex() {
         return logicalFrameIndex;
+    }
+
+    public int upscaleInputWidth() {
+        return upscaleInputWidth;
+    }
+
+    public int upscaleInputHeight() {
+        return upscaleInputHeight;
     }
 
     public boolean hasFinalColor() {

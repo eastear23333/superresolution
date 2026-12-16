@@ -43,6 +43,7 @@ final class PresentWorker {
     private final List<PendingAcquireRelease> pendingAcquireReleases = new ArrayList<>();
     private boolean paused;
     private boolean inFlight;
+    private boolean providerPresentationThreadPrepared;
     private volatile boolean terminated;
 
     PresentWorker(
@@ -132,6 +133,7 @@ final class PresentWorker {
             } catch (Throwable throwable) {
                 presenter.fail(throwable);
             }
+            presenter.pacer.closePresentationTimer();
             presenter.pacer.reset();
             synchronized (presenter.stateLock) {
                 inFlight = false;
@@ -168,7 +170,7 @@ final class PresentWorker {
                         // Off the render thread: the blit reads the captured final color.
                         batch.frameResources().awaitCaptureReady();
                     }
-                    waits = index == 0 ? batch.frameResources().readySemaphores() : new long[0];
+                    waits = index == 0 ? batch.unconsumedCaptureWaits() : new long[0];
                 } else {
                     waits = new long[]{batch.gpuReadyFences().handoffSemaphoreFor(index)};
                 }
@@ -220,11 +222,26 @@ final class PresentWorker {
             // not yet through frame generation (the worker keeps the one it dispatches queued).
             int backlogFrames = Math.max(0, presenter.presentationQueue.size() - 1)
                     + presenter.generationQueue.size();
+            long[] offsets = batch.presentationOffsets();
+            boolean continuousCadence = batch.output() != null
+                    && batch.output().maintainsPresentationCadence();
+            boolean drainBacklog = offsets == null && batch.pacingEnabled()
+                    && batch.output() != null && batch.output().allowsHostPacingBacklogDrain();
+            if (offsets != null && !providerPresentationThreadPrepared) {
+                batch.output().preparePresentationThread();
+                providerPresentationThreadPrepared = true;
+            }
+            long firstPresentNanos = 0L;
             try {
-                pacer.beginPresentFrameBatch(waited, batch.pacingEnabled(), batch.generatedCount(),
-                        batch.intervalNanos(), backlogFrames);
-                for (int position = 0; position < prepared.size(); position++) {
-                    PreparedImage image = prepared.get(position);
+                if (continuousCadence || offsets != null) {
+                    pacer.beginPresentFrameBatch(waited, offsets == null && batch.pacingEnabled(),
+                            batch.generatedCount(), batch.intervalNanos(), continuousCadence);
+                } else {
+                    pacer.beginPresentFrameBatch(waited, batch.pacingEnabled(), batch.generatedCount(),
+                            batch.intervalNanos(), backlogFrames);
+                }
+                for (int index = 0; index < prepared.size(); index++) {
+                    PreparedImage image = prepared.get(index);
                     if (isPaused()) {
                         pacer.reset();
                         break;
@@ -233,11 +250,30 @@ final class PresentWorker {
                     FramePacingTrace.Span waitTrace =
                             beginTrace("present_pacing_wait", batch, image.image);
                     try {
-                        pacer.sleepAtPresentImage(prepared.size(), position);
+                        if (offsets != null) {
+                            if (index == 0) {
+                                firstPresentNanos = pacer.providerTimelineStart(batch.intervalNanos(), continuousCadence,
+                                        presenter.presentationQueue.size() > 1);
+                            }
+                            long deadline = pacer.providerTimelineDeadline(firstPresentNanos, offsets[index],
+                                    batch.intervalNanos(), continuousCadence && presenter.presentationQueue.size() > 1);
+                            pacer.awaitPresentationDeadline(deadline);
+                        } else if (continuousCadence) {
+                            // The current head is still in the queue. Only an actual
+                            // successor, not the head itself, is evidence of backlog.
+                            boolean successorQueued = drainBacklog && presenter.presentationQueue.size() > 1;
+                            if (image.image.kind() == PresentImage.Kind.GENERATED) {
+                                pacer.sleepAtPresentGeneratedFrame(successorQueued);
+                            } else {
+                                pacer.sleepAtPresentRealFrame(successorQueued);
+                            }
+                        } else {
+                        pacer.sleepAtPresentImage(prepared.size(), index);
                         if (FramePacingTrace.INSTANCE.isRecording()) {
                             waitTrace.complete("complete",
-                                    "lead_us=" + pacer.presentLeadNanos(prepared.size(), position) / 1000L
+                                    "lead_us=" + pacer.presentLeadNanos(prepared.size(), index) / 1000L
                                             + " backlog=" + backlogFrames);
+                            }
                         }
                     } finally {
                         waitTrace.close();
@@ -249,8 +285,11 @@ final class PresentWorker {
                     try {
                         long blockedNanos = presentImage(batch, image);
                         presented = true;
-                        if (batch.pacingEnabled()) {
-                            pacer.recordPresentBlock(prepared.size(), position, blockedNanos);
+                        if (offsets == null && !continuousCadence && batch.pacingEnabled()) {
+                            pacer.recordPresentBlock(prepared.size(), index, blockedNanos);
+                        }
+                        if (index == batch.generatedCount()) {
+                            pacer.providerRealPresented(continuousCadence);
                         }
                         presentTrace.complete("complete", "presented=true");
                     } catch (Throwable throwable) {
@@ -262,7 +301,7 @@ final class PresentWorker {
                         throw throwable;
                     } finally {
                         presentTrace.close();
-                        pacer.endPresentFrame(presented && batch.pacingEnabled());
+                        pacer.endPresentFrame(presented && offsets == null && batch.pacingEnabled());
                     }
                 }
             } finally {
@@ -423,7 +462,7 @@ final class PresentWorker {
                 }
             }
             if (ready.size() == 0 && !captureReleased) {
-                for (long semaphore : batch.frameResources().readySemaphores()) {
+                for (long semaphore : batch.unconsumedCaptureWaits()) {
                     pendingWaits.add(semaphore);
                 }
             }

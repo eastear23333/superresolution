@@ -27,7 +27,9 @@ import io.homo.superresolution.common.config.SuperResolutionConfig;
 import io.homo.superresolution.common.framegeneration.FrameGeneration;
 import io.homo.superresolution.common.minecraft.MinecraftUtils;
 import io.homo.superresolution.common.perf.FrameRateLog;
+import io.homo.superresolution.common.lowlatency.nv.HostAdaptiveFrameCap;
 import io.homo.superresolution.common.presentation.PresentationBackendManager;
+import io.homo.superresolution.common.perf.FramePacingTrace;
 import io.homo.superresolution.core.graphics.vulkan.VulkanLowLatency;
 import io.homo.superresolution.core.streamline.Streamline;
 import net.minecraft.client.Minecraft;
@@ -41,6 +43,7 @@ public final class LowLatency {
     private static @Nullable LowLatencyDescription activeBackend;
     private static @Nullable LowLatencyProvider lowLatency;
     private static volatile long currentLatencyFrameId;
+    private static final HostAdaptiveFrameCap autoFrameCap = new HostAdaptiveFrameCap();
 
     static {
         LowLatencyDescriptions.register();
@@ -164,9 +167,22 @@ public final class LowLatency {
             active.sleep();
             FrameRateLog.onLowLatencySleep(System.nanoTime() - start);
         }
+
+        int targetFps = Minecraft.getInstance().level == null
+                ? 0 : FrameGeneration.hostAutoFrameRateLimit();
+        if (targetFps <= 0) {
+            autoFrameCap.reset();
+            return;
+        }
+        int outputMultiplier = 1 + FrameGeneration.hostAutoFrameCapGeneratedCount();
+        try (var trace = FramePacingTrace.INSTANCE.begin(
+                "host_frame_cap", -1, -1L, -1L, -1L, -1L, "REAL", "")) {
+            FrameGeneration.onHostFrameCapWait(autoFrameCap.paceOutputFrames(outputMultiplier, targetFps));
+        }
     }
 
     public static void onDestructiveRebuild() {
+        autoFrameCap.reset();
         LowLatencyProvider active = lowLatency;
         if (active != null) {
             active.invalidatePacing();
@@ -189,6 +205,7 @@ public final class LowLatency {
         releaseProvider();
         activeBackend = null;
         mode = null;
+        autoFrameCap.reset();
     }
 
     /**

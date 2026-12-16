@@ -24,6 +24,7 @@ import io.homo.superresolution.common.debug.GpuHangWatchdog;
 import io.homo.superresolution.common.framegeneration.FrameGeneration;
 import io.homo.superresolution.common.perf.FramePacingTrace;
 import io.homo.superresolution.common.perf.PerformanceTracker;
+import io.homo.superresolution.common.presentation.capture.FrameResources;
 import io.homo.superresolution.core.graphics.vulkan.*;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkSemaphoreCreateInfo;
@@ -44,9 +45,11 @@ final class FrameGenerationWorker {
     private final String providerId;
     private final FramePacingEstimator estimator;
     private final VulkanCommandBufferRing commandBuffers;
+    private final VulkanCommandBufferRing prepassBuffers;
     private final ArrayDeque<Long> semaphorePool = new ArrayDeque<>();
     private final ConcurrentLinkedQueue<RetiredBatch> pendingReleases = new ConcurrentLinkedQueue<>();
     private final Thread thread;
+    private FrameGenerationDispatchCompletion recordingDependency;
     private long nextDisplayIndex;
     private boolean paused;
     private boolean inFlight;
@@ -66,11 +69,22 @@ final class FrameGenerationWorker {
                 device.requireFgCommandPool()
         );
         this.thread = new Thread(this::runLoop, "SR-FrameGeneration-FG");
+        this.prepassBuffers = new VulkanCommandBufferRing(1, device.requireFgCommandPool());
         thread.setDaemon(true);
     }
 
     private static long intervalNanos(long period, int generatedCount) {
         return Math.max(500_000L, Math.min(100_000_000L, period / (generatedCount + 1L)));
+    }
+
+    private static int generatedFrameCount(ProviderInputSnapshot snapshot,
+            VulkanSwapchain.PresentationConfiguration configuration) {
+        if (snapshot == null) {
+            return 0;
+        }
+        int count = Math.min(snapshot.mode().generatedFrameCount(), AsyncFramePresenter.MAX_GENERATED_FRAMES);
+        return snapshot.hasDynamicGeneratedFrameCount()
+                ? Math.min(count, configuration.maxGeneratedFrameCount()) : count;
     }
 
     private static String validateDispatchResult(
@@ -177,8 +191,7 @@ final class FrameGenerationWorker {
                             providerId
                     );
                     ProviderInputSnapshot snapshot = work.providerInputSnapshot();
-                    int requiredCapacity = snapshot == null ? 1
-                            : Math.min(snapshot.mode().generatedFrameCount(), AsyncFramePresenter.MAX_GENERATED_FRAMES) + 1;
+                    int requiredCapacity = generatedFrameCount(snapshot, swapchain.presentationConfiguration()) + 1;
                     try {
                         FramePacingTrace.Span capacityTrace = FramePacingTrace.INSTANCE.begin(
                                 "frame_generation_queue_wait",
@@ -191,12 +204,13 @@ final class FrameGenerationWorker {
                                 providerId
                         );
                         try {
-                            presenter.presentationQueue.awaitCapacityFor(requiredCapacity);
+                            presenter.awaitPresentationCapacity(requiredCapacity);
                         } finally {
                             capacityTrace.close();
                         }
                         PresentImageBatch batch = dispatch(work, batchId);
                         try {
+                            FrameGeneration.onGeneratedFrameCountSubmitted(providerId, batch.generatedCount());
                             presenter.presentationQueue.put(batch);
                         } catch (Throwable throwable) {
                             work.frameResources().markUnrecoverable();
@@ -243,6 +257,7 @@ final class FrameGenerationWorker {
                 try {
                     if (presentDrained) {
                         commandBuffers.destroy();
+                        prepassBuffers.destroy();
                         while (!semaphorePool.isEmpty()) {
                             destroySemaphore(semaphorePool.removeFirst());
                         }
@@ -272,11 +287,18 @@ final class FrameGenerationWorker {
         FrameGenerationDispatchResult result = null;
         long[] handoffs = new long[0];
         int submittedCount = 0;
+        DispatchPrepass prepass = new DispatchPrepass(work.frameResources());
         VulkanTimestampProfiler profiler = device.timestampProfiler();
         int timestampSlot = -1;
         try {
-            int bufferCount = Math.max(1,
-                    Math.min(snapshot.mode().generatedFrameCount(), AsyncFramePresenter.MAX_GENERATED_FRAMES));
+            if (recordingDependency != null) {
+                recordingDependency.awaitCompletion();
+                recordingDependency = null;
+            }
+            int bufferCount = generatedFrameCount(snapshot, configuration);
+            if (bufferCount == 0) {
+                return buildRealOnlyBatch(work, batchId, configuration, period);
+            }
             long[] handles = new long[bufferCount];
             for (int index = 0; index < bufferCount; index++) {
                 VulkanCommandBuffer buffer = commandBuffers.acquire(device);
@@ -291,7 +313,7 @@ final class FrameGenerationWorker {
             }
             FrameGenerationDispatchInput input = new FrameGenerationDispatchInput(
                     work.frameResources(), snapshot, device, handles,
-                    configuration.width(), configuration.height(), configuration.format()
+                    configuration.width(), configuration.height(), configuration.format(), prepass
             );
             FramePacingTrace.Span providerTrace = FramePacingTrace.INSTANCE.begin(
                     "frame_generation_provider_dispatch",
@@ -314,7 +336,7 @@ final class FrameGenerationWorker {
                     }
                     SuperResolution.LOGGER.debug("Provider '{}' used real-only fallback for frame {}: {}",
                             providerId, work.realIndex(), invalidReason);
-                    return buildRealOnlyBatch(work, batchId, configuration, period);
+                    return buildRealOnlyBatch(work, batchId, configuration, period, prepass.consumed);
                 }
                 providerTrace.complete(
                         "complete",
@@ -331,6 +353,7 @@ final class FrameGenerationWorker {
                 providerTrace.close();
             }
 
+            long[] presentationOffsets = presentationOffsets(result, period);
             int submissionCount = Math.max(1, result.actualGeneratedCount());
             if (profiler != null && timestampSlot >= 0) {
                 profiler.endRegion(buffers.get(submissionCount - 1).getNativeCommandBuffer(), timestampSlot);
@@ -349,7 +372,7 @@ final class FrameGenerationWorker {
 
             FrameGenerationDispatchCompletion[] completions =
                     new FrameGenerationDispatchCompletion[handoffs.length];
-            long[] inputWaits = work.frameResources().readySemaphores();
+            long[] inputWaits = prepass.outputWaits();
             long[] captureSignals = result.realOutput() != null
                     ? work.frameResources().releaseSemaphores()
                     : new long[0];
@@ -376,8 +399,9 @@ final class FrameGenerationWorker {
                     // backend they are written by Minecraft's submission, so the first
                     // submission waits for its timeline value on the GPU, as the OpenGL path
                     // waits for the inputs' ready semaphores.
-                    long captureTimeline = index == 0 ? work.frameResources().captureTimelineSemaphore() : 0L;
-                    long captureValue = index == 0 ? work.frameResources().captureTimelineValue() : 0L;
+                    boolean waitForCapture = index == 0 && !prepass.consumed;
+                    long captureTimeline = waitForCapture ? work.frameResources().captureTimelineSemaphore() : 0L;
+                    long captureValue = waitForCapture ? work.frameResources().captureTimelineValue() : 0L;
                     lastFence = submitProviderWork(buffers.get(index), waits, stages, signals,
                             captureTimeline, captureValue);
                     submittedCount++;
@@ -397,7 +421,12 @@ final class FrameGenerationWorker {
             }
             GpuReadyFences ready = new GpuReadyFences(completions, handoffs,
                     semaphorePool::addLast, this::destroySemaphore);
-            PresentImageBatch batch = buildPresentImageBatch(work, batchId, configuration, period, result, ready);
+            if (result.output().requiresGpuCompletionBeforeNextDispatch()) {
+                // All provider submissions are ordered on one queue. Do not wait for present.
+                recordingDependency = completions[completions.length - 1];
+            }
+            PresentImageBatch batch = buildPresentImageBatch(work, batchId, configuration, period, result,
+                    ready, presentationOffsets, prepass.consumed);
             if (result.realOutput() != null) {
                 work.frameResources().markSubmitted(buffers.get(submissionCount - 1), lastFence);
             }
@@ -414,7 +443,55 @@ final class FrameGenerationWorker {
             }
             SuperResolution.LOGGER.warn("Provider '{}' dispatch failed for frame {}; using real-only fallback",
                     providerId, work.realIndex(), throwable);
-            return buildRealOnlyBatch(work, batchId, configuration, period);
+            return buildRealOnlyBatch(work, batchId, configuration, period, prepass.consumed);
+        }
+    }
+
+    private final class DispatchPrepass implements FrameGenerationDispatchInput.Prepass {
+        private final FrameResources frameResources;
+        private final long[] captureWaits;
+        private boolean consumed;
+        private long outputSemaphore;
+
+        private DispatchPrepass(FrameResources frameResources) {
+            this.frameResources = frameResources;
+            this.captureWaits = frameResources.readySemaphores();
+        }
+
+        @Override
+        public long submit(java.util.function.LongUnaryOperator record, java.util.function.LongSupplier execute) {
+            if (consumed) {
+                throw new IllegalStateException("Capture waits have already been consumed");
+            }
+            VulkanCommandBuffer buffer = prepassBuffers.acquire(device);
+            buffer.reset();
+            buffer.begin();
+            long signal = record.applyAsLong(buffer.getNativeCommandBuffer().address());
+            if (signal == 0L) {
+                buffer.reset();
+                return 0L;
+            }
+            buffer.end();
+            int[] stages = new int[captureWaits.length];
+            Arrays.fill(stages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            submitProviderWork(buffer, captureWaits, stages, new long[]{signal},
+                    frameResources.captureTimelineSemaphore(), frameResources.captureTimelineValue());
+            consumed = true;
+            try {
+                outputSemaphore = execute.getAsLong();
+                return outputSemaphore;
+            } finally {
+                if (outputSemaphore == 0L) {
+                    buffer.waitForFence();
+                }
+            }
+        }
+
+        private long[] outputWaits() {
+            if (outputSemaphore != 0L) {
+                return new long[]{outputSemaphore};
+            }
+            return consumed ? new long[0] : captureWaits;
         }
     }
 
@@ -426,9 +503,30 @@ final class FrameGenerationWorker {
                 timelineSemaphore, timelineValue, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     }
 
+    private static long[] presentationOffsets(FrameGenerationDispatchResult result, long period) {
+        int generated = result.actualGeneratedCount();
+        if (generated == 0) {
+            return null;
+        }
+        long[] offsets = result.output().presentationOffsetsNanos(period);
+        if (offsets == null) {
+            return null;
+        }
+        if (offsets.length != generated + 1 || offsets[0] != 0) {
+            throw new IllegalArgumentException("Invalid provider presentation timeline");
+        }
+        for (int index = 1; index < offsets.length; index++) {
+            if (offsets[index] <= offsets[index - 1] || offsets[index] > period) {
+                throw new IllegalArgumentException("Invalid provider presentation offset");
+            }
+        }
+        return offsets.clone();
+    }
+
     private PresentImageBatch buildPresentImageBatch(
             FrameGenerationWork work, long batchId, VulkanSwapchain.PresentationConfiguration configuration,
-            long period, FrameGenerationDispatchResult result, GpuReadyFences ready
+            long period, FrameGenerationDispatchResult result, GpuReadyFences ready, long[] presentationOffsets,
+            boolean captureReadyConsumed
     ) {
         int count = result.actualGeneratedCount();
         VulkanLowLatency.PresentBatchIds ids = VulkanLowLatency.reservePresentBatch(work.realPresentId(), count);
@@ -451,12 +549,19 @@ final class FrameGenerationWorker {
                 realPresentId, false));
         return new PresentImageBatch(work, batchId, images, configuration, intervalNanos(period, count),
                 estimator.onBatchResult(count, result.historyDisposition()), result.output(),
-                ready, result.historyDisposition());
+                ready, result.historyDisposition(), presentationOffsets, captureReadyConsumed);
     }
 
     private PresentImageBatch buildRealOnlyBatch(
             FrameGenerationWork work, long batchId, VulkanSwapchain.PresentationConfiguration configuration,
             long period
+    ) {
+        return buildRealOnlyBatch(work, batchId, configuration, period, false);
+    }
+
+    private PresentImageBatch buildRealOnlyBatch(
+            FrameGenerationWork work, long batchId, VulkanSwapchain.PresentationConfiguration configuration,
+            long period, boolean captureReadyConsumed
     ) {
         estimator.onBatchResult(0, null);
         long presentId = work.presentAllowed()
@@ -466,7 +571,7 @@ final class FrameGenerationWorker {
                 PresentImage.Kind.REAL, work.frameResources().finalColorVulkanTexture(), presentId,
                 timingPresentId, presentId, false);
         return new PresentImageBatch(work, batchId, List.of(real), configuration, intervalNanos(period, 0),
-                false, null, GpuReadyFences.none(), null);
+                false, null, GpuReadyFences.none(), null, null, captureReadyConsumed);
     }
 
     private void abortDispatch(

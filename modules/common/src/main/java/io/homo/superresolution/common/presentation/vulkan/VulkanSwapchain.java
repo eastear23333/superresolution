@@ -108,6 +108,7 @@ final class VulkanSwapchain {
     private Integer requestedPresentMode;
     private int imageFormat;
     private int imageCount;
+    private int surfaceMinImageCount = 1;
     private int plannedGeneratedFrames;
     // Whether the live swapchain was built for frame generation. Present mode and the
     // effective vsync state are fixed at creation, so a change here needs a recreate.
@@ -1000,7 +1001,7 @@ final class VulkanSwapchain {
     PresentationConfiguration presentationConfiguration() {
         synchronized (swapchainLock) {
             return new PresentationConfiguration(swapchainGeneration, swapchain, width, height,
-                    imageFormat, imageCount,
+                    imageFormat, imageCount, surfaceMinImageCount,
                     !recreateRequested && !presentationRetired
                             && swapchain != VK_NULL_HANDLE && width > 0 && height > 0);
         }
@@ -1011,7 +1012,7 @@ final class VulkanSwapchain {
     }
 
     void ensurePresentBatchFits(int targetCount) {
-        if (recreateRequested || targetCount > Math.max(0, imageCount - 1)) {
+        if (recreateRequested || targetCount > maxAcquiredImageCount(imageCount, surfaceMinImageCount)) {
             requestRecreate();
             throw new PresentTargetUnavailableException();
         }
@@ -1019,7 +1020,8 @@ final class VulkanSwapchain {
 
     PresentTarget acquirePresentTarget() {
         synchronized (applicationManagedTargetLock) {
-            if (recreateRequested || presentationRetired || applicationManagedTargetCount >= imageCount - 1) {
+            int maxAcquiredImages = maxAcquiredImageCount(imageCount, surfaceMinImageCount);
+            if (recreateRequested || presentationRetired || applicationManagedTargetCount >= maxAcquiredImages) {
                 throw new PresentTargetUnavailableException();
             }
             applicationManagedTargetCount++;
@@ -1629,6 +1631,7 @@ final class VulkanSwapchain {
             images = newImages;
             imageFormat = format.format();
             this.imageCount = newImages.length;
+            surfaceMinImageCount = capabilities.minImageCount();
             imageLayouts = new int[newImages.length];
             width = extent[0];
             height = extent[1];
@@ -1788,6 +1791,7 @@ final class VulkanSwapchain {
     private void destroySwapchain() {
         images = new long[0];
         imageLayouts = new int[0];
+        imageCount = 0;
         width = 0;
         height = 0;
         synchronized (applicationManagedTargetLock) {
@@ -1832,6 +1836,11 @@ final class VulkanSwapchain {
                                  int colorSpace) {
     }
 
+    static int maxAcquiredImageCount(int imageCount, int surfaceMinImageCount) {
+        // Leave the surface's minimum minus one images outside the acquired batch.
+        return Math.max(0, imageCount - surfaceMinImageCount + 1);
+    }
+
     record PresentationConfiguration(
             long generation,
 
@@ -1845,8 +1854,14 @@ final class VulkanSwapchain {
 
             int imageCount,
 
+            int surfaceMinImageCount,
+
             boolean available
     ) {
+        int maxGeneratedFrameCount() {
+            return Math.min(MAX_GENERATED_FRAMES,
+                    Math.max(0, maxAcquiredImageCount(imageCount, surfaceMinImageCount) - 1));
+        }
     }
 
     record PresentTarget(

@@ -32,6 +32,7 @@ import io.homo.superresolution.common.presentation.vulkan.FramePacingTiming;
 import io.homo.superresolution.common.presentation.PresentationBackendManager;
 import io.homo.superresolution.common.upscale.DispatchResource;
 import io.homo.superresolution.common.upscale.interoplayer.InteropAlgorithm;
+import io.homo.superresolution.common.workmode.SRWorkModeManager;
 import io.homo.superresolution.core.graphics.impl.framebuffer.FrameBufferAttachmentType;
 import io.homo.superresolution.core.graphics.impl.framebuffer.IFrameBuffer;
 import io.homo.superresolution.core.graphics.impl.texture.ITexture;
@@ -40,6 +41,7 @@ import io.homo.superresolution.core.graphics.vulkan.VkGlInteropSemaphore;
 import io.homo.superresolution.core.graphics.vulkan.VulkanDevice;
 import io.homo.superresolution.core.graphics.vulkan.VulkanTexture;
 import net.minecraft.client.Minecraft;
+import org.jetbrains.annotations.Nullable;
 
 public final class FrameCaptureManager {
     private static final CaptureFrameRing FRAME_RING = new CaptureFrameRing();
@@ -154,10 +156,30 @@ public final class FrameCaptureManager {
             VkGlInteropSemaphore motionReady,
             VkGlInteropSemaphore motionRelease
     ) {
+        return captureVulkanInputs(logicalFrameIndex, 0, 0, depthVk, depthGl, depthReady, depthRelease,
+                motionVk, motionGl, motionReady, motionRelease);
+    }
+
+    public static FrameResources captureVulkanInputs(
+            int logicalFrameIndex,
+            int renderWidth,
+            int renderHeight,
+            VulkanTexture depthVk,
+            GlImportableTexture2D depthGl,
+            VkGlInteropSemaphore depthReady,
+            VkGlInteropSemaphore depthRelease,
+            VulkanTexture motionVk,
+            GlImportableTexture2D motionGl,
+            VkGlInteropSemaphore motionReady,
+            VkGlInteropSemaphore motionRelease
+    ) {
         if (!isInitialized() || !isWorldFrame()) {
             return null;
         }
         FrameResources frame = beginFrame(logicalFrameIndex);
+        if (renderWidth > 0 && renderHeight > 0) {
+            frame.setUpscaleInputSize(renderWidth, renderHeight);
+        }
         frame.borrowDepth(depthVk, depthGl, depthReady, depthRelease);
         frame.borrowMotionVector(motionVk, motionGl, motionReady, motionRelease);
         return frame;
@@ -168,15 +190,30 @@ public final class FrameCaptureManager {
             ITexture depth,
             ITexture motionVector
     ) {
+        return captureCopiedVulkanInputs(logicalFrameIndex, 0, 0, depth, motionVector, false, null);
+    }
+
+    public static FrameResources captureCopiedVulkanInputs(
+            int logicalFrameIndex,
+            int renderWidth,
+            int renderHeight,
+            ITexture depth,
+            ITexture motionVector,
+            boolean sourceResolution,
+            @Nullable String motionVectorPreprocessingFunction
+    ) {
         if (!isInitialized() || !isWorldFrame()) {
             return null;
         }
         FrameResources frame = beginFrame(logicalFrameIndex);
+        if (renderWidth > 0 && renderHeight > 0) {
+            frame.setUpscaleInputSize(renderWidth, renderHeight);
+        }
         if (depth != null) {
-            frame.copyDepth(depth);
+            frame.copyDepth(depth, sourceResolution);
         }
         if (motionVector != null) {
-            frame.copyMotionVector(motionVector);
+            frame.copyMotionVector(motionVector, sourceResolution, motionVectorPreprocessingFunction);
         }
         return frame;
     }
@@ -195,6 +232,19 @@ public final class FrameCaptureManager {
         if (frame != null) {
             frame.minecraftCommandsSubmitted();
         }
+    }
+
+    /** Captures both auxiliary inputs on one requested grid from SR's actual render region. */
+    public static FrameResources captureUpscaleInputs(DispatchResource dispatch, boolean outputResolution) {
+        if (!isInitialized() || !isWorldFrame()) return null;
+        FrameResources frame = beginFrame(dispatch.frameCount());
+        frame.setUpscaleInputSize(dispatch.renderWidth(), dispatch.renderHeight());
+        frame.copyUpscaleInputs(dispatch.resources().get(InputResourceType.Depth),
+                dispatch.resources().get(InputResourceType.MotionVectors),
+                outputResolution ? dispatch.screenWidth() : dispatch.renderWidth(),
+                outputResolution ? dispatch.screenHeight() : dispatch.renderHeight(),
+                SRWorkModeManager.getCurrentState().motionVectorPreprocessingFunction());
+        return frame;
     }
 
     public static FrameResources peekCurrentFrame() {
@@ -226,20 +276,39 @@ public final class FrameCaptureManager {
         if (dispatch == null || dispatch.resources() == null) {
             return;
         }
+        if (!B3DVulkanBridge.isB3DVulkanBackend() && FrameGeneration.capturesInputsAtOutputResolution()) {
+            captureUpscaleInputs(dispatch, true);
+            return;
+        }
         FrameResources frame = beginFrame(dispatch.frameCount());
+        frame.setUpscaleInputSize(dispatch.renderWidth(), dispatch.renderHeight());
         InputResourceSet resources = dispatch.resources();
-        boolean hasDepth = resources.has(InputResourceType.Depth);
-        boolean hasMotionVectors = resources.has(InputResourceType.MotionVectors);
-        if (hasDepth && hasMotionVectors && VulkanHangBisect.COMBINED_CAPTURE) {
-            frame.copyDepthAndMotionVector(
-                    resources.get(InputResourceType.Depth), resources.get(InputResourceType.MotionVectors));
-        } else {
-            if (hasDepth) {
-                frame.copyDepth(resources.get(InputResourceType.Depth));
+        if (B3DVulkanBridge.isB3DVulkanBackend()) {
+            boolean hasDepth = resources.has(InputResourceType.Depth);
+            boolean hasMotionVectors = resources.has(InputResourceType.MotionVectors);
+            if (hasDepth && hasMotionVectors && VulkanHangBisect.COMBINED_CAPTURE) {
+                frame.copyDepthAndMotionVector(
+                        resources.get(InputResourceType.Depth), resources.get(InputResourceType.MotionVectors));
+            } else {
+                if (hasDepth) {
+                    frame.copyDepth(resources.get(InputResourceType.Depth));
+                }
+                if (hasMotionVectors) {
+                    frame.copyMotionVector(resources.get(InputResourceType.MotionVectors));
+                }
             }
-            if (hasMotionVectors) {
-                frame.copyMotionVector(resources.get(InputResourceType.MotionVectors));
-            }
+            return;
+        }
+        boolean sourceResolution = FrameGeneration.capturesInputsAtSourceResolution();
+        String motionVectorPreprocessingFunction = sourceResolution
+                ? SRWorkModeManager.getCurrentState().motionVectorPreprocessingFunction()
+                : null;
+        if (resources.has(InputResourceType.Depth)) {
+            frame.copyDepth(resources.get(InputResourceType.Depth), sourceResolution);
+        }
+        if (resources.has(InputResourceType.MotionVectors)) {
+            frame.copyMotionVector(resources.get(InputResourceType.MotionVectors), sourceResolution,
+                    motionVectorPreprocessingFunction);
         }
     }
 

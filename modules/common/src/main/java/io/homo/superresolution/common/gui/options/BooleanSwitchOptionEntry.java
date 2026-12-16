@@ -24,8 +24,11 @@ import io.homo.superresolution.core.gui.core.backends.render.RenderContext;
 import io.homo.superresolution.core.gui.widgets.switchs.LiquidGlassMaterialSwitch;
 import io.homo.superresolution.core.gui.widgets.switchs.MaterialSwitch;
 
+import java.util.function.Supplier;
+
 public class BooleanSwitchOptionEntry extends AbstractOptionEntry<Boolean, BooleanSwitchOptionEntry> {
     protected MaterialSwitch aSwitch;
+    private Supplier<Boolean> valueSupplier;
 
     public BooleanSwitchOptionEntry(Text name, Boolean value) {
         super(name, value);
@@ -68,6 +71,21 @@ public class BooleanSwitchOptionEntry extends AbstractOptionEntry<Boolean, Boole
         aSwitch.setChecked(value);
     }
 
+    /** Refreshes dependent display state without saving or firing a user-change event. */
+    public BooleanSwitchOptionEntry setValueSupplier(Supplier<Boolean> supplier) {
+        valueSupplier = supplier;
+        return this;
+    }
+
+    void refreshValueFromSupplier() {
+        if (valueSupplier != null) {
+            Boolean supplied = valueSupplier.get();
+            if (supplied != null && !supplied.equals(value)) {
+                setCurrentValue(supplied);
+            }
+        }
+    }
+
     @Override
     public Boolean value() {
         return aSwitch.isChecked();
@@ -75,6 +93,7 @@ public class BooleanSwitchOptionEntry extends AbstractOptionEntry<Boolean, Boole
 
     @Override
     public void tick(RenderContext ctx) {
+        refreshValueFromSupplier();
         boolean enabled = updateRequirements();
         aSwitch.setDisabled(!enabled);
     }

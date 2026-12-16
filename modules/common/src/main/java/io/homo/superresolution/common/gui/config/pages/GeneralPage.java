@@ -503,6 +503,21 @@ public final class GeneralPage implements ConfigPage {
                                 .setSaveConsumer(FrameGeneration::setFrameGenerationMode)
                                 .build();
 
+                        for (FrameGenerationDescription description : FrameGenerationRegistry.getDescriptions().values()) {
+                            for (FrameGenerationDescription.ModeOption option : description.getModeOptions()) {
+                                context.buildSpecialConfigOption(
+                                        builder,
+                                        option.description(),
+                                        null,
+                                        OptionRequirement.all(
+                                                context.frameGenerationOptionDisplayRequirement(description),
+                                                () -> context.frameGenerationEntry.value() == option.mode()
+                                        ),
+                                        null
+                                );
+                            }
+                        }
+
                         builder.booleanOption(
                                         Text.translatable("superresolution.screen.config.options.label.frame_generation_stabilize_frame_rate"),
                                         SuperResolutionConfig.isFrameGenerationStabilizeFrameRate())

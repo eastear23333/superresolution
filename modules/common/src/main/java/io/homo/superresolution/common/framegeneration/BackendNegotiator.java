@@ -118,14 +118,21 @@ public final class BackendNegotiator {
         return out;
     }
 
+    static boolean useAutomaticBackendPreference(String groupId, @Nullable String preferredId) {
+        if (preferredId == null || preferredId.isBlank() || FrameGenerationDescriptions.BACKEND_AUTO_ID.equals(preferredId)) {
+            return true;
+        }
+        FrameGenerationDescription preferred = FrameGenerationRegistry.getDescriptionById(preferredId);
+        return preferred == null || preferred.isAlgorithmEntry()
+                || preferred.getGroup() == null || !groupId.equals(preferred.getGroup().getId());
+    }
+
     private static List<FrameGenerationDescription> collectFrameGenerationCandidates(
             String fgGroupId,
             @Nullable String preferredFgBackendId,
             Function<String, FrameGenerationProvider> providerLookup
     ) {
-        boolean preferredAuto = preferredFgBackendId == null
-                || preferredFgBackendId.isBlank()
-                || FrameGenerationDescriptions.BACKEND_AUTO_ID.equals(preferredFgBackendId);
+        boolean preferredAuto = useAutomaticBackendPreference(fgGroupId, preferredFgBackendId);
         List<FrameGenerationDescription> out = new ArrayList<>();
         for (FrameGenerationDescription description : FrameGenerationRegistry.getDescriptions().values()) {
             if (description.isAlgorithmEntry()) {
